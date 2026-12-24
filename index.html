@@ -2,7 +2,7 @@
 <html lang="zh-Hans">
 <head>
   <meta charset="utf-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data: blob:; script-src 'sha256-tMNABZY1EbNEK2xfBMLjGZC3Um/TPVTIeCYHHXRWgnE=' blob:; font-src blob:; media-src blob:; connect-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data: blob:; script-src 'sha256-occh8DqdOxXmTbRRY06XyO1Hfj5YHoeFoWjccBne/ug=' blob:; font-src blob:; media-src blob:; connect-src 'self' https://raw.githubusercontent.com/lukechenq/snowglow/ https://api.github.com/repos/lukechenq/snowglow/; base-uri 'none'; form-action 'none'">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="theme-color" content="#030e22">
   <meta name="referrer" content="no-referrer">
@@ -292,25 +292,62 @@ THE SOFTWARE.
   }
   const objects=Object.create(null), groups=new Map();
   const pause = delay => new Promise(resolve=>setTimeout(resolve,delay));
-  async function load(id) {
-    let last;
-    for (let attempt=0;attempt<3;attempt++) {
-      const stop = new AbortController();
-      const timer = setTimeout(()=>stop.abort(),15000+attempt*7000);
-      try {
-        const res=await fetch('film/'+id+'.bin',{signal:stop.signal,credentials:'omit',cache:attempt?'reload':'default'});
-        if (!res.ok) throw new Error(String(res.status));
-        Object.assign(objects,await unpack(await res.arrayBuffer(),id));
-        return;
-      } catch(e) {
-        last=e;
-      } finally {
-        clearTimeout(timer);
+  // Only the opaque, authenticated media are mirrored. The link fragment,
+  // cookies and referrer never leave the device in these requests.
+  let apiBudget=18;
+  function readPack(id, retry) {
+    const file='film/'+id+'.bin';
+    const routes=[file, 'https://raw.githubusercontent.com/lukechenq/snowglow/main/'+file];
+    if(!retry && apiBudget>0) routes.push('https://api.github.com/repos/lukechenq/snowglow/contents/'+file);
+    return new Promise((resolve,reject)=>{
+      let cursor=0,failed=0,settled=false,delay;
+      const active=new Set();
+      function finish(){
+        settled=true;
+        clearTimeout(delay);
+        for(const controller of active)controller.abort();
       }
-      await pause(300*Math.pow(2,attempt));
-    }
-    throw last;
+      function start(){
+        if(settled || cursor>=routes.length)return;
+        clearTimeout(delay);
+        const index=cursor++;
+        // Give Pages the first chance. A slow connection can keep downloading
+        // while the browser tries a second GitHub edge.
+        if(cursor<routes.length)delay=setTimeout(start,index===0?3200:3000);
+        const stop=new AbortController();
+        active.add(stop);
+        const timer=setTimeout(()=>stop.abort(),retry?28000:21000);
+        const headers=index===2?{Accept:'application/vnd.github.raw+json'}:{};
+        if(index===2)apiBudget--;
+        fetch(routes[index],{headers,signal:stop.signal,credentials:'omit',referrerPolicy:'no-referrer',
+          cache:retry?'reload':'default'}).then(response=>{
+          if(!response.ok){
+            if(index===2 && (response.status===403 || response.status===429))apiBudget=0;
+            throw new Error(String(response.status));
+          }
+          return response.arrayBuffer();
+        }).then(data=>settled?null:unpack(data,id)).then(parts=>{
+          if(!parts || settled)return;
+          Object.assign(objects,parts);
+          finish();
+          resolve();
+        }).catch(err=>{
+          if(settled)return;
+          if(++failed===routes.length){ finish(); reject(err) }
+          else start();
+        }).finally(()=>{clearTimeout(timer);active.delete(stop)});
+      }
+      start();
+    });
   }
+  async function load(id) {
+    try { await readPack(id,false) }
+    catch {
+      await pause(650);
+      await readPack(id,true);
+    }
+  }
+
   let boot;
   try { boot=await unpack(decode64(document.getElementById('winter').textContent),'winter'); }
   catch { return showHelp(); }
